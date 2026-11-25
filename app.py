@@ -1,6 +1,7 @@
 import html
 import altair as alt
 import streamlit as st
+import re
 import pandas as pd
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as dtime
@@ -224,6 +225,15 @@ def trend_chart(d, ycols, y_title, y_max=None):
     st.altair_chart(chart.properties(height=260), width="stretch")
 
 
+NO_HW_WORDS = {"없음", "없다", "없어요", "과제없음", "숙제없음", "x", "-", "--", "x표", "none", "no", "無", "ㄴ", "0"}
+
+
+def is_real_hw(v):
+    """[수정 61] '없음.'처럼 과제가 없다는 뜻으로 적은 것은 과제로 보지 않음"""
+    t = re.sub(r"[\s.。!~·,]", "", sv(v)).lower()
+    return bool(t) and t not in NO_HW_WORDS
+
+
 def sv(v, default=""):
     """[수정 24] 데이터베이스의 빈 칸(None, nan)을 안전하게 글자로 바꾸기"""
     if v is None:
@@ -320,7 +330,7 @@ def find_missed_records(today, days=14):
     first_map = dict(zip(first_rec["class_id"], first_rec["first_d"]))
     att_map = {(int(c), d): (int(n), int(h)) for c, d, n, h in zip(att["class_id"], att["event_date"], att["n"], att["n_hw"])}
     les_set = {(int(c), d) for c, d in zip(les["class_id"], les["lesson_date"])}
-    due_map = {(int(c), d): hw for c, d, hw in zip(due["class_id"], due["due_date"], due["homework"])}
+    due_map = {(int(c), d): hw for c, d, hw in zip(due["class_id"], due["due_date"], due["homework"]) if is_real_hw(hw)}
     roster_map = dict(zip(roster_n["class_id"], roster_n["n"]))
     rows = []
     for r in sess.itertuples():
@@ -1120,7 +1130,7 @@ if menu == MENU_TODAY:
                 roster_ids = set(class_roster[class_roster["class_id"] == r.id]["member_id"])
                 my_ls = lesson_hist[lesson_hist["class_id"] == r.id]
                 logged_today = (my_ls["lesson_date"] == t_str).any()
-                prev_hw = my_ls[(my_ls["lesson_date"] < t_str) & (my_ls["homework"].fillna("").str.strip() != "")]
+                prev_hw = my_ls[(my_ls["lesson_date"] < t_str) & my_ls["homework"].map(is_real_hw).astype(bool)]
                 done = len(set(att_today[att_today["class_id"] == r.id]["member_id"])) if not att_today.empty else 0
                 with st.container(border=True):
                     a, b = st.columns([3, 1.3])
@@ -1622,6 +1632,7 @@ elif menu == MENU_ATT:
                     WHERE class_id = :c AND lesson_date < :d AND COALESCE(homework, '') <> ''
                     ORDER BY lesson_date DESC LIMIT 1
                 """), conn, params={"c": cid, "d": str(bdate)})
+                hw_due = hw_due[[is_real_hw(h) for h in hw_due["homework"]]]   # [수정 61] '없음'은 빼기
 
             if roster.empty:
                 st.info("이 반에 배정된 학생이 없습니다. '반·시간표 관리 → ③ 학생 배정'에서 추가해 주세요.")
@@ -1777,9 +1788,15 @@ elif menu == MENU_ATT:
                             DO UPDATE SET content = EXCLUDED.content, homework = EXCLUDED.homework,
                                           due_date = EXCLUDED.due_date, notes = EXCLUDED.notes
                         """), {"c": cid, "d": str(bdate), "ct": l_content.strip(), "hw": l_hw.strip(),
-                               "due": str(l_due) if (l_due and l_hw.strip()) else None, "nt": l_notes.strip()})
+                               "due": str(l_due) if (l_due and is_real_hw(l_hw)) else None, "nt": l_notes.strip()})
                     st.session_state["flash"] = f"📖 {cname} {bdate.strftime('%m/%d')} 수업 기록을 저장했어요."
+                    st.session_state["ls_saved"] = (cid, str(bdate), datetime.now(KST).strftime("%H:%M"))
                     st.rerun()
+            # [수정 61] 저장 결과를 알림(잠깐 뜨는 것)뿐 아니라 이 자리에 남겨서 확실히 보이게
+            ls_ok = st.session_state.get("ls_saved")
+            if ls_ok and ls_ok[0] == cid and ls_ok[1] == str(bdate) and has_ls:
+                st.success(f"✅ {bdate.month}/{bdate.day}({WEEKDAYS[bdate.weekday()]}) {cname} 수업 기록이 저장돼 있어요. "
+                           f"(저장 {ls_ok[2]})")
             if del_ls:
                 if not confirm_ls_del:
                     st.warning("삭제하려면 '이 날짜 수업 기록 삭제'를 먼저 체크해 주세요.")
