@@ -188,7 +188,8 @@ EXAM_HELP = {
     "수업 테스트": "OX·빈칸·단답 테스트를 반 학생 전체 표로 한 번에 입력해요. 맞은 개수만 적으면 정답률이 자동 계산돼요.",
     "기타": "사설 모의고사, 단원평가 등 점수와 만점만 기록해요.",
 }
-HW_OPTIONS = ["-", "완료", "미흡", "안 함"]   # [수정 25] 과제 검사
+HW_OPTIONS = ["-", "완료", "미흡", "안 함", "검사 생략"]   # [수정 25] 과제 검사 / [수정 62] 검사 생략
+HW_CHECKED = ["완료", "미흡", "안 함"]   # 실제로 검사한 것만 (완료율 계산용)
 LOG_TARGETS = ["학생", "학부모", "둘 다"]       # [수정 30] 상담 대상
 LOG_METHODS = ["대면", "전화", "문자·카톡"]     # [수정 30] 상담 방법
 PARENT_RELS = ["-", "어머니", "아버지", "보호자"]
@@ -381,6 +382,17 @@ def mark_no_class(class_id, d_str, kind, event_id, name):
             """), {"c": int(class_id), "d": d_str})
     dd = datetime.strptime(d_str, "%Y-%m-%d").date()
     st.session_state["flash"] = f"🚫 {dd.month}/{dd.day} {name} 수업 없었음으로 처리했어요."
+
+
+def skip_hw_check(class_id, d_str, name):
+    """[수정 62] 과제는 있었지만 그날 검사하지 않고 넘어감 → '검사 생략'으로 남김 (완료율에는 안 들어감)"""
+    with engine.begin() as conn:
+        conn.execute(text("""
+            UPDATE attendance SET homework_status = '검사 생략'
+            WHERE class_id = :c AND event_date = :d AND COALESCE(homework_status, '') = ''
+        """), {"c": int(class_id), "d": d_str})
+    dd = datetime.strptime(d_str, "%Y-%m-%d").date()
+    st.session_state["flash"] = f"📝 {dd.month}/{dd.day} {name} 과제는 '검사 생략'으로 남겼어요."
 
 
 def mock_total(r, l, g, total):
@@ -1097,13 +1109,18 @@ if menu == MENU_TODAY:
                                        + ("　`🔁 보강`" if mm.kind == "보강" else ("　`🔁 보강 포함`" if mm.kind == "보강+정규" else ""))))
                         st.caption("빠진 것: " + " · ".join(mm.issues)
                                    + (md(f"　|　검사할 과제: {mm.hw}") if "📝 과제 검사" in mm.issues and mm.hw else ""))
-                        k1, k2, _k = st.columns([1, 1, 0.6])
+                        hw_only = "📝 과제 검사" in mm.issues
+                        k1, k2, k3 = st.columns([1, 1, 1.1])
                         k1.button("기록하기 →", key=f"miss_go_{mm.class_id}_{mm.date}", type="primary",
                                   on_click=go_record_date, args=(mm.name, mm.date), width="stretch")
                         k2.button("🚫 수업 없었음", key=f"miss_no_{mm.class_id}_{mm.date}",
                                   on_click=mark_no_class,
                                   args=(mm.class_id, mm.date, mm.kind, mm.event_id, mm.name), width="stretch",
                                   help="정규 수업이면 그날을 휴강으로, 보강이면 그 보강 일정을 지워요.")
+                        if hw_only:   # [수정 62] 과제 검사가 빠진 카드에만
+                            k3.button("📝 검사 생략", key=f"miss_skip_{mm.class_id}_{mm.date}",
+                                      on_click=skip_hw_check, args=(mm.class_id, mm.date, mm.name), width="stretch",
+                                      help="그날 과제 검사를 하지 않았을 때. '검사 생략'으로 남고 과제 완료율에는 들어가지 않아요.")
 
         # [수정 27] 다가오는 일주일 보강·휴강 미리 알림
         if not upcoming.empty:
@@ -1643,13 +1660,27 @@ elif menu == MENU_ATT:
                     h0 = hw_due.iloc[0]
                     due_txt = f" · 제출 {sv(h0['due_date'])[5:].replace('-', '/')}" if sv(h0["due_date"]) else ""
                     st.info(md(f"📝 **검사할 과제** ({h0['lesson_date'][5:].replace('-', '/')} 수업): "
-                               f"{h0['homework']}{due_txt}  \n표의 '과제' 칸에서 완료 / 미흡 / 안 함을 골라 주세요."))
+                               f"{h0['homework']}{due_txt}  \n표의 '과제' 칸에서 완료 / 미흡 / 안 함을 골라 주세요. 오늘 검사하지 않으면 '검사 생략'."))
+                # [수정 63] 과제 칸을 한 번에 채우기 (저장 전이라 예외 학생만 고치고 저장하면 됨)
+                fill_key = f"hwfill_{cid}_{bdate}"
+                fill_val = st.session_state.get(fill_key)
+                if not hw_due.empty:
+                    hf1, hf2, hf3 = st.columns([1, 1, 2])
+                    if hf1.button("✅ 과제 모두 '완료'로", key=f"hwall_ok_{cid}_{bdate}", width="stretch"):
+                        st.session_state[fill_key] = "완료"
+                        st.rerun()
+                    if hf2.button("📝 모두 '검사 생략'으로", key=f"hwall_skip_{cid}_{bdate}", width="stretch"):
+                        st.session_state[fill_key] = "검사 생략"
+                        st.rerun()
+                    if fill_val:
+                        hf3.markdown(f"<div style='padding-top:0.5rem;color:#2e7d4f'>표의 과제 칸을 모두 '{fill_val}'(으)로 채웠어요. "
+                                     f"예외 학생만 바꾸고 저장하세요.</div>", unsafe_allow_html=True)
                 edit_df = pd.DataFrame({
                     "학생ID": roster["id"],
                     "이름": roster["name"],
                     "소속": roster["group_name"].fillna(""),
                     "출결": [prev.get(i, "출석") for i in roster["id"]],
-                    "과제": [prev_hw.get(i, "-") for i in roster["id"]],
+                    "과제": [fill_val if fill_val else prev_hw.get(i, "-") for i in roster["id"]],
                 })
                 if prev:
                     st.caption("✅ 이 날짜에 저장된 출결을 불러왔어요. 고친 뒤 다시 저장하면 덮어씁니다.")
@@ -1662,12 +1693,12 @@ elif menu == MENU_ATT:
                         "학생ID": None,
                         "출결": st.column_config.SelectboxColumn("출결", options=STATUS_OPTIONS, required=True),
                         "과제": st.column_config.SelectboxColumn("과제", options=HW_OPTIONS, required=True,
-                                                               help="지난 시간 과제 검사 결과. 검사할 과제가 없으면 '-'"),
+                                                               help="지난 시간 과제 검사 결과. 검사할 과제가 없으면 '-', 과제는 있었지만 검사를 안 했으면 '검사 생략'"),
                     },
                     disabled=["이름", "소속"],
                     hide_index=True,
                     width="stretch",
-                    key=f"bulk_editor_{cid}_{bdate}",
+                    key=f"bulk_editor_{cid}_{bdate}_{fill_val or ''}",
                 )
                 if st.button(f"💾 {cname} 출결·과제 {len(edited)}명 한 번에 저장", type="primary"):
                     with engine.begin() as conn:
@@ -1680,6 +1711,7 @@ elif menu == MENU_ATT:
                                 VALUES (:m, :d, :s, :c, :h)
                             """), {"m": int(r["학생ID"]), "d": str(bdate), "s": r["출결"], "c": cid,
                                    "h": "" if sv(r["과제"], "-") == "-" else r["과제"]})
+                    st.session_state.pop(fill_key, None)
                     counts = edited["출결"].value_counts()
                     hw_txt = hw_summary(edited)
                     st.success(f"{cname} {bdate} 출결 저장 완료 · " + ", ".join(f"{k} {v}명" for k, v in counts.items())
@@ -2768,7 +2800,7 @@ elif menu == MENU_PORTFOLIO:
                         # [수정 25] 출석률, 과제 완료율
                         n_all = len(df_att)
                         n_ok = int(df_att["상태"].isin(["출석", "보강완료"]).sum())
-                        hw_rows = df_att[df_att["과제"].isin(HW_OPTIONS[1:])]
+                        hw_rows = df_att[df_att["과제"].isin(HW_CHECKED)]
                         m1, m2 = st.columns(2)
                         m1.metric("출석률", f"{n_ok / n_all * 100:.0f}%", help=f"출석·보강완료 {n_ok} / 전체 {n_all}회")
                         if len(hw_rows):
@@ -3481,7 +3513,7 @@ elif menu == MENU_CLASSVIEW:
         # ---- 한눈에 보는 숫자 ----
         stu_ids = set(cv_stu["id"])
         att_now = cv_att[cv_att["member_id"].isin(stu_ids)]
-        hw_rows = att_now[att_now["hw"].isin(HW_OPTIONS[1:])]
+        hw_rows = att_now[att_now["hw"].isin(HW_CHECKED)]
         qz_now = cv_quiz[cv_quiz["member_id"].isin(stu_ids)].copy()
         if not qz_now.empty:
             qz_now["rate"] = qz_now["score"].astype(float) / qz_now["max_score"].fillna(100).astype(float) * 100
@@ -3512,7 +3544,7 @@ elif menu == MENU_CLASSVIEW:
                     if lp_gap is None or lp_gap > 30:
                         no_contact.append(s_.name)
                     a_ = att_now[att_now["member_id"] == s_.id]
-                    h_ = a_[a_["hw"].isin(HW_OPTIONS[1:])]
+                    h_ = a_[a_["hw"].isin(HW_CHECKED)]
                     q_ = qz_now[qz_now["member_id"] == s_.id] if len(qz_now) else qz_now
                     absent = int((a_["status"] == "결석").sum())
                     rows.append({
