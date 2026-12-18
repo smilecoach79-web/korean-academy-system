@@ -808,13 +808,16 @@ def student_button(member_id, name, key):
 
 TASK_KINDS = ["개별 보강", "재시험", "과제 재제출", "기타"]
 TASK_ICONS = {"개별 보강": "🙋", "재시험": "📝", "과제 재제출": "📚", "기타": "📌"}
-MK_METHODS = ["대면", "동영상", "자료 제공"]                      # [수정 57] 개별 보강 방식
-MK_ICONS = {"대면": "🙋", "동영상": "🎬", "자료 제공": "📄"}
+MK_METHODS = ["대면", "동영상", "자료 제공", "보강 안 함"]        # [수정 57] 개별 보강 방식 / [수정 64] 보강 안 함
+MK_ICONS = {"대면": "🙋", "동영상": "🎬", "자료 제공": "📄", "보강 안 함": "⏭️"}
+MK_SKIP = "보강 안 함"   # 결석은 그대로 두고 사유만 남김 (저장하면 바로 완료 처리)
 
 
 def task_title(kind, method):
     """'🎬 개별 보강 · 동영상'처럼 종류와 방식을 한 번에"""
     m_ = sv(method)
+    if kind == "개별 보강" and m_ == MK_SKIP:
+        return "⏭️ 보강 안 함"
     if kind == "개별 보강" and m_:
         return f"{MK_ICONS.get(m_, '🙋')} 개별 보강 · {m_}"
     return f"{TASK_ICONS.get(kind, '📌')} {kind}"
@@ -1733,10 +1736,13 @@ elif menu == MENU_ATT:
                     if not has.empty:
                         h_ = has.iloc[0]
                         mth_ = sv(h_["method"])
-                        state_ = ("✅ 보강 완료" if bool(h_["done"]) else "📌 보강 잡힘") + (f" ({MK_ICONS.get(mth_, '')} {mth_})" if mth_ else "")
-                        st.markdown(f"**{ab.name}** · {state_} · {_d_label(h_['due_date'])}"
-                                    + (f" {sv(h_['start_time'])}" if sv(h_['start_time']) else "")
-                                    + (f" · {md(sv(h_['memo']))}" if sv(h_['memo']) else ""))
+                        if mth_ == MK_SKIP:   # [수정 64]
+                            st.markdown(f"**{ab.name}** · ⏭️ 보강 안 함" + (f" · {md(sv(h_['memo']))}" if sv(h_['memo']) else ""))
+                        else:
+                            state_ = ("✅ 보강 완료" if bool(h_["done"]) else "📌 보강 잡힘") + (f" ({MK_ICONS.get(mth_, '')} {mth_})" if mth_ else "")
+                            st.markdown(f"**{ab.name}** · {state_} · {_d_label(h_['due_date'])}"
+                                        + (f" {sv(h_['start_time'])}" if sv(h_['start_time']) else "")
+                                        + (f" · {md(sv(h_['memo']))}" if sv(h_['memo']) else ""))
                     elif ab.status == "보강완료":
                         st.markdown(f"**{ab.name}** · ✅ 보강완료로 기록됨")
                     else:
@@ -1744,19 +1750,25 @@ elif menu == MENU_ATT:
                             st.markdown(f"**{ab.name}** · 결석 → 개별 보강 잡기")
                             x0, x1, x2, x3 = st.columns([1.3, 1, 0.9, 1.6])
                             mk_w = x0.radio("방식", MK_METHODS, horizontal=True, key=f"mkw_{cid}_{bdate}_{ab.member_id}",
-                                            help="동영상·자료는 보낸 날이나 '확인할 날'로 날짜를 잡으세요.")
+                                            help="동영상·자료는 보낸 날이나 '확인할 날'로 날짜를 잡으세요. "
+                                                 "'보강 안 함'은 결석은 그대로 두고 메모에 사유만 남겨요 (날짜·시간은 안 써도 돼요).")
                             mk_d = x1.date_input("날짜", value=max(bdate, today_kst()) + timedelta(days=1))
                             mk_t = x2.time_input("시간 (선택)", value=None, step=300)
-                            mk_m = x3.text_input("메모 (선택)", placeholder="보강 내용, 영상·자료 이름 등")
+                            mk_m = x3.text_input("메모 (선택)", placeholder="보강 내용 / 보강 안 하면 그 사유")
                             if st.form_submit_button("📌 개별 보강 잡기", type="primary"):
+                                skip_ = mk_w == MK_SKIP
                                 with engine.begin() as conn:
                                     conn.execute(text("""
-                                        INSERT INTO student_tasks (member_id, kind, method, due_date, start_time, memo, class_id, origin_date)
-                                        VALUES (:m, '개별 보강', :w, :d, :t, :mm, :c, :o)
-                                    """), {"m": int(ab.member_id), "w": mk_w, "d": str(mk_d),
-                                           "t": mk_t.strftime("%H:%M") if mk_t else None, "mm": mk_m.strip(),
-                                           "c": cid, "o": str(bdate)})
-                                st.session_state["flash"] = f"📌 {ab.name} {mk_w} 보강을 {josa(f'{mk_d.month}/{mk_d.day}({WEEKDAYS[mk_d.weekday()]})', '으로', '로')} 잡았어요."
+                                        INSERT INTO student_tasks (member_id, kind, method, due_date, start_time, memo, class_id,
+                                                                   origin_date, done, done_date)
+                                        VALUES (:m, '개별 보강', :w, :d, :t, :mm, :c, :o, :dn, :dd)
+                                    """), {"m": int(ab.member_id), "w": mk_w,
+                                           "d": str(today_kst()) if skip_ else str(mk_d),
+                                           "t": None if skip_ else (mk_t.strftime("%H:%M") if mk_t else None),
+                                           "mm": mk_m.strip(), "c": cid, "o": str(bdate),
+                                           "dn": skip_, "dd": str(today_kst()) if skip_ else None})
+                                st.session_state["flash"] = (f"⏭️ {ab.name} 보강 안 함으로 정리했어요. 출결은 '결석' 그대로예요." if skip_ else
+                                                             f"📌 {ab.name} {mk_w} 보강을 {josa(f'{mk_d.month}/{mk_d.day}({WEEKDAYS[mk_d.weekday()]})', '으로', '로')} 잡았어요.")
                                 st.rerun()
 
             # ----- [수정 19] 수업 내용 · 과제 -----
@@ -2736,8 +2748,15 @@ elif menu == MENU_PORTFOLIO:
                 st.subheader(f"📌 할 일 {len(open_t)}건" if len(open_t) else "📌 할 일")
                 mk_done = done_t[done_t["kind"] == "개별 보강"]
                 if len(mk_done):   # [수정 57] 보강을 어떤 방식으로 했는지 모아 보기
-                    parts_ = [f"{w} {int((mk_done['method'] == w).sum())}" for w in MK_METHODS if (mk_done["method"] == w).sum()]
-                    st.caption(f"지금까지 개별 보강 {len(mk_done)}회" + (f" ({' · '.join(parts_)})" if parts_ else ""))
+                    mk_real = mk_done[mk_done["method"] != MK_SKIP]
+                    n_skip = int((mk_done["method"] == MK_SKIP).sum())
+                    parts_ = [f"{w} {int((mk_real['method'] == w).sum())}" for w in MK_METHODS[:-1] if (mk_real["method"] == w).sum()]
+                    bits_ = []
+                    if len(mk_real):
+                        bits_.append(f"개별 보강 {len(mk_real)}회" + (f" ({' · '.join(parts_)})" if parts_ else ""))
+                    if n_skip:
+                        bits_.append(f"보강 안 함 {n_skip}회")
+                    st.caption("지금까지 결석 뒤 " + " · ".join(bits_))
                 if open_t.empty:
                     st.caption("남은 할 일이 없어요.")
                 else:
@@ -2763,14 +2782,19 @@ elif menu == MENU_PORTFOLIO:
                         nm_ = st.text_input("메모", placeholder="예: 관동별곡 어휘 OX 재시험, 교재 p.45~52 다시 풀기")
                         if st.form_submit_button("📌 할 일 저장", type="primary"):
                             o_d, o_c = ab_opts[nab] if nk == "개별 보강" else (None, None)
+                            skip_ = nk == "개별 보강" and nw == MK_SKIP   # [수정 64] 보강 안 함은 바로 완료
                             with engine.begin() as conn2:
                                 conn2.execute(text("""
-                                    INSERT INTO student_tasks (member_id, kind, method, due_date, start_time, memo, class_id, origin_date)
-                                    VALUES (:m, :k, :w, :d, :t, :mm, :c, :o)
-                                """), {"m": int(selected_id), "k": nk, "w": nw if nk == "개별 보강" else "", "d": str(nd_),
-                                       "t": nt_.strftime("%H:%M") if nt_ else None, "mm": nm_.strip(),
-                                       "c": int(o_c) if o_c is not None and not pd.isna(o_c) else None, "o": o_d})
-                            st.session_state["flash"] = (f"📌 {m_info['name']} {josa(nk, '을', '를')} "
+                                    INSERT INTO student_tasks (member_id, kind, method, due_date, start_time, memo, class_id,
+                                                               origin_date, done, done_date)
+                                    VALUES (:m, :k, :w, :d, :t, :mm, :c, :o, :dn, :dd)
+                                """), {"m": int(selected_id), "k": nk, "w": nw if nk == "개별 보강" else "",
+                                       "d": str(today_kst()) if skip_ else str(nd_),
+                                       "t": None if skip_ else (nt_.strftime("%H:%M") if nt_ else None), "mm": nm_.strip(),
+                                       "c": int(o_c) if o_c is not None and not pd.isna(o_c) else None, "o": o_d,
+                                       "dn": skip_, "dd": str(today_kst()) if skip_ else None})
+                            st.session_state["flash"] = (f"⏭️ {m_info['name']} 보강 안 함으로 정리했어요." if skip_ else
+                                                         f"📌 {m_info['name']} {josa(nk, '을', '를')} "
                                                          f"{josa(f'{nd_.month}/{nd_.day}({WEEKDAYS[nd_.weekday()]})', '으로', '로')} 잡았어요.")
                             st.rerun()
                 with ta2.expander(f"✅ 완료한 할 일 {len(done_t)}건"):
