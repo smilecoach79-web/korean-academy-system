@@ -12,7 +12,8 @@ KST = timezone(timedelta(hours=9))
 
 def today_kst():
     return datetime.now(KST).date()
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, text, event, exc
+import time as time_mod
 
 # ----------------- DB 연결 설정 (Supabase PostgreSQL) -----------------
 st.set_page_config(page_title="국어 전문 학생 종합 관리 시스템", layout="wide")
@@ -25,13 +26,68 @@ except Exception:
     st.stop()
 
 
+# [수정 65] 빠르게: 데이터베이스(서울)와 앱 서버(미국)가 멀어서, 같은 내용을 다시 묻지 않도록 기억해 둠
+#   - 표(테이블)마다 '고친 횟수'를 세고, 그 표를 고치면 그 표를 쓰는 기억만 새로 불러옴
+#   - 그래서 저장하면 바뀐 내용은 바로 보이고, 안 바뀐 표는 다시 묻지 않음
+DB_TABLES = ["members", "attendance", "scores", "logs", "classes", "class_schedules", "class_members",
+             "class_events", "student_tasks", "lessons"]
+_TBL_RE = re.compile(r"\b(" + "|".join(DB_TABLES) + r")\b")
+
+
+@st.cache_resource
+def table_versions():
+    return {t: 0 for t in DB_TABLES}
+
+
 # [수정 5] 화면을 누를 때마다 DB 연결을 새로 만들지 않도록, 연결은 한 번만 만들어 재사용
 @st.cache_resource
 def get_engine():
-    return create_engine(DB_URL, pool_pre_ping=True)
+    # 연결 확인(SELECT 1)을 매번 하면 그때마다 서울까지 한 번 더 다녀와야 해서,
+    # 30초 넘게 쉬었던 연결만 확인하고 끊겼으면 새로 연결함
+    eng = create_engine(DB_URL, pool_pre_ping=False, pool_recycle=600)
+    vers = table_versions()
+
+    @event.listens_for(eng, "checkin")
+    def _mark_idle(dbapi_conn, rec):
+        rec.info["last_used"] = time_mod.time()
+
+    @event.listens_for(eng, "checkout")
+    def _ping_if_idle(dbapi_conn, rec, proxy):
+        if time_mod.time() - rec.info.get("last_used", 0) > 30:
+            try:
+                cur = dbapi_conn.cursor()
+                cur.execute("SELECT 1")
+                cur.close()
+                dbapi_conn.rollback()
+            except Exception:
+                raise exc.DisconnectionError()
+
+    @event.listens_for(eng, "before_cursor_execute")
+    def _bump_on_write(conn, cursor, statement, parameters, context, executemany):
+        head = statement.lstrip()[:12].upper()
+        if head.startswith(("INSERT", "UPDATE", "DELETE", "ALTER", "CREATE", "DROP", "TRUNCATE")):
+            for t_ in set(_TBL_RE.findall(statement)):
+                vers[t_] += 1
+    return eng
 
 
 engine = get_engine()
+
+
+@st.cache_data(ttl=900, max_entries=600, show_spinner=False)
+def _cached_read(sql_str, params_key, vers_key):
+    with engine.connect() as c_:
+        return pd.read_sql_query(text(sql_str), c_, params=dict(params_key))
+
+
+def rq(sql, conn=None, params=None):
+    """[수정 65] pd.read_sql_query 대신: 같은 질문은 기억해 둔 답을 씀 (쓰는 표가 바뀌면 다시 물음)"""
+    s_ = str(sql)
+    vers = table_versions()
+    vkey = tuple(sorted((t_, vers[t_]) for t_ in set(_TBL_RE.findall(s_))))
+    pkey = tuple(sorted((k_, str(v_) if not isinstance(v_, (int, float, str, bool, type(None))) else v_)
+                        for k_, v_ in (params or {}).items()))
+    return _cached_read(s_, pkey, vkey)
 
 
 # [수정 5] 테이블 확인도 앱이 처음 켜질 때 한 번만 실행
@@ -254,11 +310,11 @@ SESSION_COLS = ["date", "class_id", "name", "start_time", "end_time", "kind", "m
 def load_sessions(start_d, end_d):
     """[수정 27] 날짜별 실제 수업 = 정규 시간표 + 보강 (휴강은 canceled=True로 표시)"""
     with engine.connect() as conn:
-        reg = pd.read_sql_query("""
+        reg = rq("""
             SELECT s.class_id, c.name, s.weekday, s.start_time, s.end_time
             FROM class_schedules s JOIN classes c ON c.id = s.class_id WHERE c.active
         """, conn)
-        ev = pd.read_sql_query(text("""
+        ev = rq(text("""
             SELECT e.id AS event_id, e.class_id, c.name, e.event_date, e.kind, e.start_time, e.end_time, e.memo
             FROM class_events e JOIN classes c ON c.id = e.class_id
             WHERE c.active AND e.event_date BETWEEN :a AND :b
@@ -303,28 +359,28 @@ def find_missed_records(today, days=14):
     if sess.empty:
         return pd.DataFrame()
     with engine.connect() as conn:
-        first_rec = pd.read_sql_query("""
+        first_rec = rq("""
             SELECT class_id, MIN(d) AS first_d FROM (
                 SELECT class_id, event_date AS d FROM attendance WHERE class_id IS NOT NULL
                 UNION ALL SELECT class_id, lesson_date AS d FROM lessons
             ) x GROUP BY class_id
         """, conn)
-        att = pd.read_sql_query(text("""
+        att = rq(text("""
             SELECT class_id, event_date, COUNT(*) AS n,
                    SUM(CASE WHEN COALESCE(homework_status, '') <> '' THEN 1 ELSE 0 END) AS n_hw
             FROM attendance WHERE class_id IS NOT NULL AND event_date BETWEEN :a AND :b
             GROUP BY class_id, event_date
         """), conn, params={"a": str(start), "b": str(end)})
-        les = pd.read_sql_query(text("""
+        les = rq(text("""
             SELECT class_id, lesson_date FROM lessons
             WHERE lesson_date BETWEEN :a AND :b
               AND (COALESCE(content, '') <> '' OR COALESCE(homework, '') <> '')
         """), conn, params={"a": str(start), "b": str(end)})
-        due = pd.read_sql_query(text("""
+        due = rq(text("""
             SELECT class_id, due_date, homework FROM lessons
             WHERE due_date BETWEEN :a AND :b AND COALESCE(homework, '') <> ''
         """), conn, params={"a": str(start), "b": str(end)})
-        roster_n = pd.read_sql_query("""
+        roster_n = rq("""
             SELECT cm.class_id, COUNT(*) AS n FROM class_members cm JOIN members m ON m.id = cm.member_id
             WHERE m.status = '재원' OR m.status IS NULL GROUP BY cm.class_id
         """, conn)
@@ -826,7 +882,7 @@ def task_title(kind, method):
 def load_tasks(where_sql="", params=None):
     """[수정 56] 학생 할 일 불러오기"""
     with engine.connect() as conn:
-        return pd.read_sql_query(text(f"""
+        return rq(text(f"""
             SELECT t.id, t.member_id, m.name, m.group_name, t.kind, COALESCE(t.method, '') AS method,
                    t.due_date, t.start_time, t.memo,
                    t.class_id, COALESCE(c.name, '') AS class_name, t.origin_date, t.done, t.done_date
@@ -942,7 +998,7 @@ def task_cards(df, kp, show_student=True):
 def load_followups(until_date):
     """[수정 30] 아직 안 한 '다시 연락' 약속 (until_date까지, None이면 전부)"""
     with engine.connect() as conn:
-        df = pd.read_sql_query(text("""
+        df = rq(text("""
             SELECT l.id, l.member_id, l.log_date, l.topic, l.target, l.followup_date, l.followup_note,
                    m.name, m.contact, m.parent_contact, m.parent_relation
             FROM logs l JOIN members m ON m.id = l.member_id
@@ -998,7 +1054,7 @@ def pick_member(m_df, key, label):
     """[수정 53] 학교·학년 / 수강반으로 좁혀서 학생 고르기 (m_df: id, name, group_name, status)
     - 이름이 같은 학생이 있을 때만 번호를 붙여 구분"""
     with engine.connect() as conn:
-        cm = pd.read_sql_query("""
+        cm = rq("""
             SELECT cm.member_id, c.name FROM class_members cm JOIN classes c ON c.id = cm.class_id
             WHERE c.active ORDER BY c.name
         """, conn)
@@ -1040,13 +1096,13 @@ if menu == MENU_TODAY:
     st.header(f"🏠 오늘 · {t.strftime('%m월 %d일')} ({WEEKDAYS[t.weekday()]})")
 
     with engine.connect() as conn:
-        active = pd.read_sql_query(f"SELECT id, name, group_name FROM members {ACTIVE_ONLY} ORDER BY group_name, name", conn)
-        class_roster = pd.read_sql_query(f"""
+        active = rq(f"SELECT id, name, group_name FROM members {ACTIVE_ONLY} ORDER BY group_name, name", conn)
+        class_roster = rq(f"""
             SELECT cm.class_id, cm.member_id
             FROM class_members cm JOIN members m ON m.id = cm.member_id
             {ACTIVE_ONLY.replace('status', 'm.status')}
         """, conn)
-        att_today = pd.read_sql_query(text("""
+        att_today = rq(text("""
             SELECT a.member_id, a.class_id, m.name AS 이름, m.group_name AS 소속,
                    COALESCE(c.name, '') AS 반, a.status AS 상태, COALESCE(a.homework_status, '') AS 과제
             FROM attendance a JOIN members m ON a.member_id = m.id
@@ -1054,14 +1110,14 @@ if menu == MENU_TODAY:
             WHERE a.event_date = :d ORDER BY c.name, m.name
         """), conn, params={"d": t_str})
         log_week = conn.execute(text("SELECT COUNT(*) FROM logs WHERE log_date >= :d"), {"d": week_ago}).scalar()
-        recent_logs = pd.read_sql_query("""
+        recent_logs = rq("""
             SELECT l.log_date AS 일자, m.name AS 이름, m.group_name AS 소속,
                    COALESCE(NULLIF(l.target, ''), '미분류') AS 대상, l.topic AS 주제,
                    l.details, l.member_id
             FROM logs l JOIN members m ON l.member_id = m.id
             ORDER BY l.log_date DESC, l.id DESC LIMIT 5
         """, conn)
-        recent_scores = pd.read_sql_query("""
+        recent_scores = rq("""
             SELECT s.record_date AS 일자, COALESCE(s.exam_type, '모의고사') AS 종류, m.name AS 이름,
                    s.category AS 시험, s.score, s.max_score, s.member_id, m.group_name,
                    s.grade, s.exam_scope, s.quiz_format, s.wrong_questions, s.feedback,
@@ -1142,7 +1198,7 @@ if menu == MENU_TODAY:
         else:
             # [수정 19] 반별 수업 기록: 오늘 기록 여부 + 지난 시간 과제
             with engine.connect() as conn:
-                lesson_hist = pd.read_sql_query(text("""
+                lesson_hist = rq(text("""
                     SELECT class_id, lesson_date, content, homework, due_date, notes FROM lessons
                     WHERE lesson_date <= :d ORDER BY lesson_date DESC
                 """), conn, params={"d": t_str})
@@ -1293,7 +1349,7 @@ elif menu == MENU_MEMBERS:
     col_add, col_edit, col_del = st.columns([1, 1, 1])
     # [수정 33] 학생 등록·수정에서도 수강 반을 고를 수 있게
     with engine.connect() as conn:
-        all_cls = pd.read_sql_query("SELECT id, name, active FROM classes ORDER BY active DESC, name", conn)
+        all_cls = rq("SELECT id, name, active FROM classes ORDER BY active DESC, name", conn)
     cls_name_of = {int(r["id"]): r["name"] + ("" if r["active"] else " (운영 종료)") for _, r in all_cls.iterrows()}
     cls_active = all_cls["active"].astype(bool)   # [수정 39] 반이 하나도 없을 때도 안전하게
     act_names = list(all_cls[cls_active]["name"])
@@ -1308,7 +1364,7 @@ elif menu == MENU_MEMBERS:
 
     def resolve_classes(conn, names):
         """[수정 36] 고른 반 이름 → 반 번호. 목록에 없는 새 이름이면 그 자리에서 반을 새로 만듦"""
-        existing = pd.read_sql_query(text("SELECT id, name FROM classes"), conn)
+        existing = rq(text("SELECT id, name FROM classes"), conn)
         by_norm = {_norm(n): int(i) for i, n in zip(existing["id"], existing["name"])}
         ids, created = [], []
         for n in names:
@@ -1345,7 +1401,7 @@ elif menu == MENU_MEMBERS:
             st.session_state["add_msg"] = ("warning", "학생 이름을 입력해 주세요.")
             return
         with engine.connect() as conn:
-            dup = pd.read_sql_query(text("SELECT id, name, group_name, status FROM members WHERE name = :n ORDER BY id"),
+            dup = rq(text("SELECT id, name, group_name, status FROM members WHERE name = :n ORDER BY id"),
                                     conn, params={"n": nm})
         if not dup.empty and not st.session_state.get("new_dup_ok", False):
             who = ", ".join(f"{r['name']}({sv(r['group_name'], '소속 없음')}, {sv(r['status'], '재원')}) · ID {r['id']}"
@@ -1403,7 +1459,7 @@ elif menu == MENU_MEMBERS:
     with col_edit:
         with st.expander("✏️ 학생 정보 수정", expanded=False):
             with engine.connect() as conn:
-                m_list_edit = pd.read_sql_query("SELECT id, name, group_name, status FROM members ORDER BY id ASC", conn)
+                m_list_edit = rq("SELECT id, name, group_name, status FROM members ORDER BY id ASC", conn)
 
             target_edit_id = None if m_list_edit.empty else pick_member(m_list_edit, "edit_pick", "수정할 학생")
             if m_list_edit.empty:
@@ -1411,9 +1467,9 @@ elif menu == MENU_MEMBERS:
             elif target_edit_id is not None:
 
                 with engine.connect() as conn:
-                    curr_info = pd.read_sql_query(text("SELECT * FROM members WHERE id = :id"), conn, params={"id": target_edit_id}).iloc[0]
+                    curr_info = rq(text("SELECT * FROM members WHERE id = :id"), conn, params={"id": target_edit_id}).iloc[0]
 
-                    cur_cls_names = list(pd.read_sql_query(
+                    cur_cls_names = list(rq(
                         text("SELECT c.name FROM class_members cm JOIN classes c ON c.id = cm.class_id WHERE cm.member_id = :m"),
                         conn, params={"m": target_edit_id})["name"])
 
@@ -1453,7 +1509,7 @@ elif menu == MENU_MEMBERS:
     with col_del:
         with st.expander("⚙️ 퇴원 처리 · 삭제", expanded=False):
             with engine.connect() as conn:
-                m_list = pd.read_sql_query("SELECT id, name, group_name, status FROM members ORDER BY id ASC", conn)
+                m_list = rq("SELECT id, name, group_name, status FROM members ORDER BY id ASC", conn)
 
             target_id = None if m_list.empty else pick_member(m_list, "del_pick", "대상 학생")
             if m_list.empty:
@@ -1510,7 +1566,7 @@ elif menu == MENU_MEMBERS:
     st.subheader("📋 전체 학생 명단 검색 및 조회")
 
     with engine.connect() as conn:
-        df_members_raw = pd.read_sql_query(f"""
+        df_members_raw = rq(f"""
             SELECT m.id AS "ID", m.name AS 이름, m.group_name AS "학교·학년",
                    (SELECT string_agg(c.name, ', ' ORDER BY c.name)
                       FROM class_members cm JOIN classes c ON c.id = cm.class_id
@@ -1562,7 +1618,7 @@ elif menu == MENU_ATT:
     st.header("2. 출석 및 수업 참여 관리")
     with engine.connect() as conn:
         # [수정 4] 퇴원생은 입력 목록에서 제외
-        members = pd.read_sql_query(f"SELECT id, name, group_name FROM members {ACTIVE_ONLY} ORDER BY name ASC", conn)
+        members = rq(f"SELECT id, name, group_name FROM members {ACTIVE_ONLY} ORDER BY name ASC", conn)
 
     if members.empty:
         st.warning("먼저 학생을 등록해 주세요.")
@@ -1572,9 +1628,9 @@ elif menu == MENU_ATT:
         # ----- [수정 14] 반 단위 출결 한 번에 입력 -----
         st.subheader("🏫 반 단위 출결")
         with engine.connect() as conn:
-            classes_df = pd.read_sql_query("SELECT id, name FROM classes WHERE active ORDER BY name", conn)
-            sched_df = pd.read_sql_query("SELECT class_id, weekday, start_time, end_time FROM class_schedules ORDER BY weekday, start_time", conn)
-            today_mk = pd.read_sql_query(text("SELECT class_id FROM class_events WHERE kind = '보강' AND event_date = :d"),
+            classes_df = rq("SELECT id, name FROM classes WHERE active ORDER BY name", conn)
+            sched_df = rq("SELECT class_id, weekday, start_time, end_time FROM class_schedules ORDER BY weekday, start_time", conn)
+            today_mk = rq(text("SELECT class_id FROM class_events WHERE kind = '보강' AND event_date = :d"),
                                          conn, params={"d": str(today_kst())})
 
         if classes_df.empty:
@@ -1616,7 +1672,7 @@ elif menu == MENU_ATT:
             my_sched = sched_df[sched_df["class_id"] == cid]
             # [수정 27] 이 날짜가 보강·휴강으로 잡혀 있는지
             with engine.connect() as conn:
-                day_ev = pd.read_sql_query(text(
+                day_ev = rq(text(
                     "SELECT kind, start_time, end_time, memo FROM class_events WHERE class_id = :c AND event_date = :d"
                 ), conn, params={"c": cid, "d": str(bdate)})
             mk_ev, cx_ev = day_ev[day_ev["kind"] == "보강"], day_ev[day_ev["kind"] == "휴강"]
@@ -1637,17 +1693,17 @@ elif menu == MENU_ATT:
                            "보강이라면 그대로 저장해도 되고, '내 시간표'에서 보강으로 미리 잡아 둘 수도 있어요.")
 
             with engine.connect() as conn:
-                roster = pd.read_sql_query(text("""
+                roster = rq(text("""
                     SELECT m.id, m.name, m.group_name
                     FROM class_members cm JOIN members m ON m.id = cm.member_id
                     WHERE cm.class_id = :c AND (m.status = '재원' OR m.status IS NULL)
                     ORDER BY m.name
                 """), conn, params={"c": cid})
-                existing = pd.read_sql_query(text(
+                existing = rq(text(
                     "SELECT member_id, status, homework_status FROM attendance WHERE class_id = :c AND event_date = :d"
                 ), conn, params={"c": cid, "d": str(bdate)})
                 # [수정 25] 이 날 검사할 과제: 이 날짜 이전 수업에서 낸 가장 최근 과제
-                hw_due = pd.read_sql_query(text("""
+                hw_due = rq(text("""
                     SELECT lesson_date, homework, due_date FROM lessons
                     WHERE class_id = :c AND lesson_date < :d AND COALESCE(homework, '') <> ''
                     ORDER BY lesson_date DESC LIMIT 1
@@ -1704,16 +1760,17 @@ elif menu == MENU_ATT:
                     key=f"bulk_editor_{cid}_{bdate}_{fill_val or ''}",
                 )
                 if st.button(f"💾 {cname} 출결·과제 {len(edited)}명 한 번에 저장", type="primary"):
+                    # [수정 65] 학생마다 따로 오가지 않고 한 번에 지우고 한 번에 넣음
+                    rows_ = [{"m": int(r["학생ID"]), "d": str(bdate), "s": r["출결"], "c": cid,
+                              "h": "" if sv(r["과제"], "-") == "-" else r["과제"]} for _, r in edited.iterrows()]
                     with engine.begin() as conn:
-                        for _, r in edited.iterrows():
-                            conn.execute(text(
-                                "DELETE FROM attendance WHERE member_id = :m AND event_date = :d AND class_id = :c"
-                            ), {"m": int(r["학생ID"]), "d": str(bdate), "c": cid})
-                            conn.execute(text("""
-                                INSERT INTO attendance (member_id, event_date, status, class_id, homework_status)
-                                VALUES (:m, :d, :s, :c, :h)
-                            """), {"m": int(r["학생ID"]), "d": str(bdate), "s": r["출결"], "c": cid,
-                                   "h": "" if sv(r["과제"], "-") == "-" else r["과제"]})
+                        conn.execute(text(
+                            "DELETE FROM attendance WHERE event_date = :d AND class_id = :c AND member_id = ANY(:ms)"
+                        ), {"d": str(bdate), "c": cid, "ms": [r_["m"] for r_ in rows_]})
+                        conn.execute(text("""
+                            INSERT INTO attendance (member_id, event_date, status, class_id, homework_status)
+                            VALUES (:m, :d, :s, :c, :h)
+                        """), rows_)
                     st.session_state.pop(fill_key, None)
                     counts = edited["출결"].value_counts()
                     hw_txt = hw_summary(edited)
@@ -1722,7 +1779,7 @@ elif menu == MENU_ATT:
 
             # ----- [수정 56] 결석생 개별 보강 잡기 -----
             with engine.connect() as conn:
-                absent_df = pd.read_sql_query(text("""
+                absent_df = rq(text("""
                     SELECT a.member_id, m.name, a.status FROM attendance a JOIN members m ON m.id = a.member_id
                     WHERE a.class_id = :c AND a.event_date = :d AND a.status IN ('결석', '보강완료') ORDER BY m.name
                 """), conn, params={"c": cid, "d": str(bdate)})
@@ -1774,10 +1831,10 @@ elif menu == MENU_ATT:
             # ----- [수정 19] 수업 내용 · 과제 -----
             st.markdown(f"#### 📖 {bdate.strftime('%m월 %d일')}({WEEKDAYS[bdate.weekday()]}) 수업 내용 · 과제")
             with engine.connect() as conn:
-                cur_ls = pd.read_sql_query(text(
+                cur_ls = rq(text(
                     "SELECT content, homework, due_date, notes FROM lessons WHERE class_id = :c AND lesson_date = :d"
                 ), conn, params={"c": cid, "d": str(bdate)})
-                past_ls = pd.read_sql_query(text("""
+                past_ls = rq(text("""
                     SELECT lesson_date AS 날짜, content AS 수업내용, homework AS 과제, due_date AS 제출일, notes AS 메모
                     FROM lessons WHERE class_id = :c ORDER BY lesson_date DESC LIMIT 30
                 """), conn, params={"c": cid})
@@ -1902,7 +1959,7 @@ elif menu == MENU_ATT:
         with col_att_edit:
             with st.expander("✏️/🗑️ 출결 수정 및 삭제", expanded=False):
                 with engine.connect() as conn:
-                    att_for_edit = pd.read_sql_query("""
+                    att_for_edit = rq("""
                         SELECT a.id, a.event_date, a.status, m.name, m.group_name
                         FROM attendance a
                         JOIN members m ON a.member_id = m.id
@@ -1955,7 +2012,7 @@ elif menu == MENU_ATT:
         st.divider()
         st.subheader("🕒 최근 등록된 출결 (최신 10건)")
         with engine.connect() as conn:
-            recent_att = pd.read_sql_query("""
+            recent_att = rq("""
                 SELECT a.event_date AS 날짜, m.name AS 이름, m.group_name AS 소속,
                        COALESCE(c.name, '') AS 반, a.status AS 출결상태,
                        COALESCE(a.homework_status, '') AS 과제, a.member_id
@@ -1973,7 +2030,7 @@ elif menu == MENU_SCORE:
     back_link()
     st.header("📝 성적 및 국어 평가")
     with engine.connect() as conn:
-        members = pd.read_sql_query(f"SELECT id, name, group_name FROM members {ACTIVE_ONLY} ORDER BY name ASC", conn)
+        members = rq(f"SELECT id, name, group_name FROM members {ACTIVE_ONLY} ORDER BY name ASC", conn)
 
     if members.empty:
         st.warning("먼저 학생을 등록해 주세요.")
@@ -2107,7 +2164,7 @@ elif menu == MENU_SCORE:
         stu_opts = list(member_dict.keys())
         if exam_type != "수업 테스트":
             with engine.connect() as conn:
-                sc_cm = pd.read_sql_query("""
+                sc_cm = rq("""
                     SELECT cm.member_id, c.name FROM class_members cm JOIN classes c ON c.id = cm.class_id
                     WHERE c.active ORDER BY c.name
                 """, conn)
@@ -2184,8 +2241,8 @@ elif menu == MENU_SCORE:
 
         elif exam_type == "수업 테스트":
             with engine.connect() as conn:
-                qz_classes = pd.read_sql_query("SELECT id, name FROM classes WHERE active ORDER BY name", conn)
-                qz_sched = pd.read_sql_query("SELECT class_id, weekday FROM class_schedules", conn)
+                qz_classes = rq("SELECT id, name FROM classes WHERE active ORDER BY name", conn)
+                qz_sched = rq("SELECT class_id, weekday FROM class_schedules", conn)
             if qz_classes.empty:
                 st.info("'반·시간표 관리'에서 반을 만들고 학생을 배정하면, 반 학생 전체 테스트 점수를 한 번에 입력할 수 있어요.")
             else:
@@ -2205,13 +2262,13 @@ elif menu == MENU_SCORE:
                 q_total = m3.number_input("전체 문항 수", min_value=1, max_value=200, value=10, step=1, key="qz_total")
 
                 with engine.connect() as conn:
-                    q_roster = pd.read_sql_query(text("""
+                    q_roster = rq(text("""
                         SELECT m.id, m.name, m.group_name
                         FROM class_members cm JOIN members m ON m.id = cm.member_id
                         WHERE cm.class_id = :c AND (m.status = '재원' OR m.status IS NULL)
                         ORDER BY m.name
                     """), conn, params={"c": q_cid})
-                    q_prev = pd.read_sql_query(text("""
+                    q_prev = rq(text("""
                         SELECT member_id, score, feedback FROM scores
                         WHERE exam_type = '수업 테스트' AND class_id = :c AND record_date = :d AND category = :n
                     """), conn, params={"c": q_cid, "d": str(q_date), "n": q_name})
@@ -2291,7 +2348,7 @@ elif menu == MENU_SCORE:
         # ---------- 저장된 성적 수정 · 삭제 ----------
         def load_score_rows(where_sql="", params=None, limit=100):
             with engine.connect() as conn:
-                df = pd.read_sql_query(text(f"""
+                df = rq(text(f"""
                     SELECT s.*, m.name AS m_name
                     FROM scores s JOIN members m ON s.member_id = m.id
                     {where_sql}
@@ -2411,7 +2468,7 @@ elif menu == MENU_SCORE:
 
         st.subheader("🕒 최근 입력한 성적")
         with engine.connect() as conn:
-            recent_sc = pd.read_sql_query("""
+            recent_sc = rq("""
                 SELECT COALESCE(s.exam_type, '모의고사') AS 종류, s.record_date AS 일자, m.name AS 이름,
                        s.category AS 시험, s.score, s.max_score, COALESCE(s.grade, '') AS 등급,
                        COALESCE(NULLIF(s.exam_scope, ''), s.quiz_format, '') AS "범위·유형",
@@ -2442,7 +2499,7 @@ elif menu == MENU_LOG:
     ss = st.session_state
     with engine.connect() as conn:
         # [수정 4] 퇴원생은 입력 목록에서 제외
-        members = pd.read_sql_query(f"""
+        members = rq(f"""
             SELECT id, name, group_name, contact, parent_contact, parent_relation
             FROM members {ACTIVE_ONLY} ORDER BY name ASC
         """, conn)
@@ -2509,7 +2566,7 @@ elif menu == MENU_LOG:
 
         def load_log_rows(where_sql="", params=None, limit=100):
             with engine.connect() as conn:
-                return pd.read_sql_query(text(f"""
+                return rq(text(f"""
                     SELECT l.id, l.log_date, l.topic, l.details, l.target, l.method,
                            l.followup_date, l.followup_note, l.followup_done, m.name, m.group_name
                     FROM logs l JOIN members m ON l.member_id = m.id
@@ -2609,7 +2666,7 @@ elif menu == MENU_LOG:
         st.divider()
         st.subheader("🕒 최근 상담 기록")
         with engine.connect() as conn:
-            recent_lg = pd.read_sql_query("""
+            recent_lg = rq("""
                 SELECT l.log_date AS 상담일자, m.name AS 이름, COALESCE(NULLIF(l.target, ''), '미분류') AS 대상,
                        COALESCE(l.method, '') AS 방법, l.topic AS 주제,
                        CASE WHEN l.followup_date IS NULL THEN ''
@@ -2639,7 +2696,7 @@ elif menu == MENU_LOG:
 elif menu == MENU_PORTFOLIO:
     st.header("5. 국어 학습 종합 포트폴리오")
     with engine.connect() as conn:
-        members = pd.read_sql_query("SELECT id, name, group_name, status FROM members ORDER BY name ASC", conn)
+        members = rq("SELECT id, name, group_name, status FROM members ORDER BY name ASC", conn)
 
     if members.empty:
         st.warning("등록된 학생이 없습니다.")
@@ -2681,13 +2738,13 @@ elif menu == MENU_PORTFOLIO:
             st.session_state["pf_last_id"] = int(selected_id)
 
             with engine.connect() as conn:
-                m_info = pd.read_sql_query(text("SELECT * FROM members WHERE id = :id"), conn, params={"id": selected_id}).iloc[0]
+                m_info = rq(text("SELECT * FROM members WHERE id = :id"), conn, params={"id": selected_id}).iloc[0]
                 st.markdown(f"### 👤 {m_info['name']} 학생 ({sv(m_info['group_name'], '소속 없음')})")
-                my_classes = pd.read_sql_query(text("""
+                my_classes = rq(text("""
                     SELECT c.id, c.name FROM class_members cm JOIN classes c ON c.id = cm.class_id
                     WHERE cm.member_id = :id ORDER BY c.name
                 """), conn, params={"id": selected_id})
-                my_sched = pd.read_sql_query(text("""
+                my_sched = rq(text("""
                     SELECT s.class_id, s.weekday, s.start_time, s.end_time FROM class_schedules s
                     JOIN class_members cm ON cm.class_id = s.class_id
                     WHERE cm.member_id = :id ORDER BY s.weekday, s.start_time
@@ -2722,7 +2779,7 @@ elif menu == MENU_PORTFOLIO:
                         f"{r.name} ({schedule_text(my_sched[my_sched['class_id'] == r.id]) or '시간 미등록'})"
                         for r in my_classes.itertuples())))
                     # [수정 26] 같은 반 학생에게 바로 이동
-                    mates = pd.read_sql_query(text("""
+                    mates = rq(text("""
                         SELECT cm.class_id, m.id, m.name FROM class_members cm JOIN members m ON m.id = cm.member_id
                         WHERE cm.class_id IN (SELECT class_id FROM class_members WHERE member_id = :id)
                           AND m.id <> :id AND (m.status = '재원' OR m.status IS NULL)
@@ -2763,7 +2820,7 @@ elif menu == MENU_PORTFOLIO:
                     task_cards(open_t, "pf", show_student=False)
                 ta1, ta2 = st.columns(2)
                 with ta1.expander("➕ 할 일 추가 (개별 보강 · 재시험 · 과제 재제출)"):
-                    absences = pd.read_sql_query(text("""
+                    absences = rq(text("""
                         SELECT a.event_date, a.class_id, COALESCE(c.name, '') AS cname FROM attendance a
                         LEFT JOIN classes c ON c.id = a.class_id
                         WHERE a.member_id = :m AND a.status = '결석' ORDER BY a.event_date DESC LIMIT 20
@@ -2812,7 +2869,7 @@ elif menu == MENU_PORTFOLIO:
 
                 with col_att:
                     st.subheader("📅 출결 · 과제")
-                    df_att = pd.read_sql_query(text("""
+                    df_att = rq(text("""
                         SELECT a.event_date AS 일자, COALESCE(c.name, '') AS 반, a.status AS 상태,
                                COALESCE(a.homework_status, '') AS 과제
                         FROM attendance a LEFT JOIN classes c ON c.id = a.class_id
@@ -2836,7 +2893,7 @@ elif menu == MENU_PORTFOLIO:
                         st.dataframe(df_att, hide_index=True, width="stretch")
 
                 # [수정 21] 시험 종류별로 그래프를 나눠서
-                df_sc_all = pd.read_sql_query(text("""
+                df_sc_all = rq(text("""
                     SELECT record_date, COALESCE(exam_type, '모의고사') AS exam_type, category, score, max_score,
                            grade, exam_scope, quiz_format, reading_score, literature_score, grammar_score,
                            wrong_questions, feedback, school_avg
@@ -2895,7 +2952,7 @@ elif menu == MENU_PORTFOLIO:
 
                 st.divider()
                 st.subheader("💬 상담 이력")
-                df_lg = pd.read_sql_query(text("""
+                df_lg = rq(text("""
                     SELECT log_date AS 일자, COALESCE(NULLIF(target, ''), '미분류') AS 대상, COALESCE(method, '') AS 방법,
                            topic AS 주제, details AS 상세내용,
                            CASE WHEN followup_date IS NULL OR followup_date = '' THEN ''
@@ -2915,14 +2972,14 @@ elif menu == MENU_TIMETABLE:
     t0 = today_kst()
     with engine.connect() as conn:
         # [수정 20] 반별 학생 이름 (마우스를 올리면 보여 줄 목록)
-        tt_names = pd.read_sql_query("""
+        tt_names = rq("""
             SELECT cm.class_id, m.name, m.group_name
             FROM class_members cm JOIN members m ON m.id = cm.member_id
             WHERE m.status = '재원' OR m.status IS NULL
             ORDER BY m.name
         """, conn)
-        tt_cls = pd.read_sql_query("SELECT id, name FROM classes WHERE active ORDER BY name", conn)
-        tt_sched = pd.read_sql_query("SELECT class_id, weekday, start_time, end_time FROM class_schedules", conn)
+        tt_cls = rq("SELECT id, name FROM classes WHERE active ORDER BY name", conn)
+        tt_sched = rq("SELECT class_id, weekday, start_time, end_time FROM class_schedules", conn)
     names_map = {cid: list(g["name"]) for cid, g in tt_names.groupby("class_id")}
 
     def minutes(hhmm):
@@ -2960,7 +3017,7 @@ elif menu == MENU_TIMETABLE:
             if st.button(f"💾 {ev_cname} {ev_label} {ev_kind} 저장", type="primary", key="ev_save"):
                 ds = str(ev_date)
                 with engine.connect() as conn:
-                    same = pd.read_sql_query(text(
+                    same = rq(text(
                         "SELECT start_time FROM class_events WHERE class_id = :c AND event_date = :d AND kind = :k"
                     ), conn, params={"c": ev_cid, "d": ds, "k": ev_kind})
                 if ev_kind == "보강":
@@ -3000,7 +3057,7 @@ elif menu == MENU_TIMETABLE:
             # [수정 51] 지난 일주일 것도 보여서 잘못 잡은 일정을 고칠 수 있게
             st.markdown("**최근 · 다가오는 보강 · 휴강**")
             with engine.connect() as conn:
-                ev_list = pd.read_sql_query(text("""
+                ev_list = rq(text("""
                     SELECT e.id, e.class_id, e.event_date, e.kind, c.name, e.start_time, e.end_time, e.memo,
                            EXISTS (SELECT 1 FROM attendance a WHERE a.class_id = e.class_id
                                    AND a.event_date = e.event_date) AS done
@@ -3186,7 +3243,7 @@ elif menu == MENU_TIMETABLE:
         #   - 휴대폰처럼 좁은 화면에서는 요일별로 위아래로 이어서 보여 줌
         with engine.connect() as conn:
             # [수정 51] 출결을 기록한 수업 = 한 수업
-            done_df = pd.read_sql_query(text("""
+            done_df = rq(text("""
                 SELECT DISTINCT class_id, event_date FROM attendance
                 WHERE class_id IS NOT NULL AND event_date BETWEEN :a AND :b
             """), conn, params={"a": str(monday), "b": str(sunday)})
@@ -3268,9 +3325,9 @@ elif menu == MENU_TIMETABLE:
 elif menu == MENU_CLASS:
     st.header("🏫 반·시간표 관리")
     with engine.connect() as conn:
-        classes_all = pd.read_sql_query("SELECT id, name, grade, notes, active FROM classes ORDER BY active DESC, name", conn)
-        sched_all = pd.read_sql_query("SELECT id, class_id, weekday, start_time, end_time FROM class_schedules ORDER BY weekday, start_time", conn)
-        counts = pd.read_sql_query(f"""
+        classes_all = rq("SELECT id, name, grade, notes, active FROM classes ORDER BY active DESC, name", conn)
+        sched_all = rq("SELECT id, class_id, weekday, start_time, end_time FROM class_schedules ORDER BY weekday, start_time", conn)
+        counts = rq(f"""
             SELECT cm.class_id, COUNT(*) AS n FROM class_members cm JOIN members m ON m.id = cm.member_id
             {ACTIVE_ONLY.replace('status', 'm.status')} GROUP BY cm.class_id
         """, conn)
@@ -3294,7 +3351,7 @@ elif menu == MENU_CLASS:
         if ev_cls.selection.rows:
             crow = classes_all.iloc[ev_cls.selection.rows[0]]
             with engine.connect() as conn:
-                c_students = pd.read_sql_query(text("""
+                c_students = rq(text("""
                     SELECT m.id, m.name, m.group_name FROM class_members cm JOIN members m ON m.id = cm.member_id
                     WHERE cm.class_id = :c AND (m.status = '재원' OR m.status IS NULL) ORDER BY m.name
                 """), conn, params={"c": int(crow["id"])})
@@ -3431,8 +3488,8 @@ elif menu == MENU_CLASS:
             as_name = st.selectbox("반 선택", list(as_opts.keys()), key="assign_class_sel")
             as_id = as_opts[as_name]
             with engine.connect() as conn:
-                students = pd.read_sql_query(f"SELECT id, name, group_name FROM members {ACTIVE_ONLY} ORDER BY group_name, name", conn)
-                current = pd.read_sql_query(text("SELECT member_id FROM class_members WHERE class_id = :c"), conn, params={"c": as_id})
+                students = rq(f"SELECT id, name, group_name FROM members {ACTIVE_ONLY} ORDER BY group_name, name", conn)
+                current = rq(text("SELECT member_id FROM class_members WHERE class_id = :c"), conn, params={"c": as_id})
             if students.empty:
                 st.info("먼저 '구성원 등록/목록'에서 학생을 등록해 주세요.")
             else:
@@ -3465,7 +3522,7 @@ elif menu == MENU_CLASSVIEW:
     ss = st.session_state
     t0 = today_kst()
     with engine.connect() as conn:
-        cv_all = pd.read_sql_query("SELECT id, name, grade, notes, active FROM classes ORDER BY active DESC, name", conn)
+        cv_all = rq("SELECT id, name, grade, notes, active FROM classes ORDER BY active DESC, name", conn)
 
     if cv_all.empty:
         st.info("아직 만든 반이 없습니다. '반·시간표 관리'에서 반을 만들어 주세요.")
@@ -3485,30 +3542,30 @@ elif menu == MENU_CLASSVIEW:
         cv_name = crow["name"]
 
         with engine.connect() as conn:
-            cv_sched = pd.read_sql_query(text(
+            cv_sched = rq(text(
                 "SELECT weekday, start_time, end_time FROM class_schedules WHERE class_id = :c ORDER BY weekday, start_time"
             ), conn, params={"c": cv_id})
-            cv_stu = pd.read_sql_query(text("""
+            cv_stu = rq(text("""
                 SELECT m.id, m.name, m.group_name FROM class_members cm JOIN members m ON m.id = cm.member_id
                 WHERE cm.class_id = :c AND (m.status = '재원' OR m.status IS NULL) ORDER BY m.name
             """), conn, params={"c": cv_id})
-            cv_parent = pd.read_sql_query(text("""
+            cv_parent = rq(text("""
                 SELECT member_id, MAX(log_date) AS last_parent FROM logs
                 WHERE target IN ('학부모', '둘 다') GROUP BY member_id
             """), conn)
-            cv_att = pd.read_sql_query(text("""
+            cv_att = rq(text("""
                 SELECT member_id, event_date, status, COALESCE(homework_status, '') AS hw
                 FROM attendance WHERE class_id = :c
             """), conn, params={"c": cv_id})
-            cv_quiz = pd.read_sql_query(text("""
+            cv_quiz = rq(text("""
                 SELECT member_id, record_date, category, score, max_score, quiz_format
                 FROM scores WHERE exam_type = '수업 테스트' AND class_id = :c
             """), conn, params={"c": cv_id})
-            cv_ls = pd.read_sql_query(text("""
+            cv_ls = rq(text("""
                 SELECT lesson_date, content, homework, due_date, notes FROM lessons
                 WHERE class_id = :c ORDER BY lesson_date DESC LIMIT 12
             """), conn, params={"c": cv_id})
-            cv_ev = pd.read_sql_query(text("""
+            cv_ev = rq(text("""
                 SELECT event_date, kind, start_time, end_time, memo FROM class_events
                 WHERE class_id = :c AND event_date >= :t ORDER BY event_date
             """), conn, params={"c": cv_id, "t": str(t0)})
@@ -3625,13 +3682,13 @@ elif menu == MENU_BACKUP:
     st.divider()
 
     with engine.connect() as conn:
-        df_exp_members = pd.read_sql_query("""
+        df_exp_members = rq("""
             SELECT id AS 학생ID, name AS 이름, group_name AS 소속_학교, contact AS 학생연락처,
                    parent_contact AS 학부모연락처, parent_relation AS 학부모관계, notes AS 학습메모, status AS 재원상태
             FROM members ORDER BY id ASC
         """, conn)
 
-        df_exp_attendance = pd.read_sql_query("""
+        df_exp_attendance = rq("""
             SELECT a.id AS 출결ID, a.event_date AS 일자, m.name AS 학생이름, m.group_name AS 소속_학교, a.status AS 출결상태,
                    COALESCE(a.homework_status, '') AS 과제검사
             FROM attendance a
@@ -3639,7 +3696,7 @@ elif menu == MENU_BACKUP:
             ORDER BY a.event_date DESC, a.id DESC
         """, conn)
 
-        df_exp_scores = pd.read_sql_query("""
+        df_exp_scores = rq("""
             SELECT s.id AS 평가ID, s.record_date AS 시험일자, m.name AS 학생이름, m.group_name AS 소속_학교,
                    COALESCE(s.exam_type, '모의고사') AS 시험종류, s.category AS 시험이름,
                    s.score AS 점수, s.max_score AS 만점, s.grade AS 등급_성취도, s.percentile AS 백분위,
@@ -3652,7 +3709,7 @@ elif menu == MENU_BACKUP:
             ORDER BY s.record_date DESC, s.id DESC
         """, conn)
 
-        df_exp_logs = pd.read_sql_query("""
+        df_exp_logs = rq("""
             SELECT l.id AS 일지ID, l.log_date AS 상담일자, m.name AS 학생이름, m.group_name AS 소속_학교,
                    l.target AS 대상, l.method AS 방법, l.topic AS 상담주제, l.details AS 면담상세내용,
                    l.followup_date AS 다시연락일, l.followup_note AS 다시연락내용, l.followup_done AS 연락완료
@@ -3711,7 +3768,7 @@ elif menu == MENU_BACKUP:
     # [수정 12] 반·시간표 백업
     st.subheader("5️⃣ 반·시간표 및 수강생")
     with engine.connect() as conn:
-        df_exp_classes = pd.read_sql_query("""
+        df_exp_classes = rq("""
             SELECT c.name AS 반이름, c.grade AS 학년,
                    CASE WHEN c.active THEN '운영 중' ELSE '운영 종료' END AS 상태,
                    (SELECT string_agg(substr('월화수목금토일', s.weekday + 1, 1) || ' ' || s.start_time || '~' || s.end_time,
@@ -3736,7 +3793,7 @@ elif menu == MENU_BACKUP:
     # [수정 19] 수업 일지 백업
     st.subheader("6️⃣ 수업 일지 (수업 내용 · 과제)")
     with engine.connect() as conn:
-        df_exp_lessons = pd.read_sql_query("""
+        df_exp_lessons = rq("""
             SELECT l.lesson_date AS 수업일, c.name AS 반이름, l.content AS 수업내용,
                    l.homework AS 과제, l.due_date AS 제출일, l.notes AS 메모
             FROM lessons l JOIN classes c ON c.id = l.class_id
@@ -3755,7 +3812,7 @@ elif menu == MENU_BACKUP:
     # [수정 27] 보강·휴강 일정 백업
     st.subheader("7️⃣ 보강 · 휴강 일정")
     with engine.connect() as conn:
-        df_exp_events = pd.read_sql_query("""
+        df_exp_events = rq("""
             SELECT e.event_date AS 날짜, e.kind AS 종류, c.name AS 반이름,
                    e.start_time AS 시작, e.end_time AS 종료, e.memo AS 메모
             FROM class_events e JOIN classes c ON c.id = e.class_id
@@ -3774,7 +3831,7 @@ elif menu == MENU_BACKUP:
     # [수정 56] 학생 할 일 백업
     st.subheader("8️⃣ 학생 할 일 (개별 보강 · 재시험 · 과제 재제출)")
     with engine.connect() as conn:
-        df_exp_tasks = pd.read_sql_query("""
+        df_exp_tasks = rq("""
             SELECT t.due_date AS 날짜, t.start_time AS 시간, m.name AS 이름, t.kind AS 종류,
                    COALESCE(t.method, '') AS 보강방식, t.memo AS 메모,
                    COALESCE(c.name, '') AS 반, t.origin_date AS 결석한날,
